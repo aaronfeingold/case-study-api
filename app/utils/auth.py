@@ -50,10 +50,14 @@ def get_session_token():
     raise AuthError('No session token provided')
 
 
-def validate_better_auth_session(session_token):
+def validate_better_auth_session(session_token, track_login=False):
     """
     Validate Better Auth session token
     Simple database lookup - no JWT decoding or token hashing
+
+    Args:
+        session_token: The session token to validate
+        track_login: If True, update last_login and create audit log entry
     """
     try:
         from urllib.parse import unquote
@@ -85,6 +89,29 @@ def validate_better_auth_session(session_token):
 
         if not user.is_active:
             raise AuthError('User account is inactive')
+
+        # Track login if requested
+        if track_login:
+            old_last_login = user.last_login
+            user.last_login = datetime.utcnow()
+
+            # Create audit log entry for login
+            from app.utils.audit import create_audit_log
+            create_audit_log(
+                table_name='users',
+                record_id=user.id,
+                action='LOGIN',
+                old_values={'last_login': old_last_login.isoformat() if old_last_login else None},
+                new_values={'last_login': user.last_login.isoformat()},
+                user_email=user.email,
+                reason='User login event'
+            )
+
+            try:
+                db.session.commit()
+            except Exception as commit_error:
+                current_app.logger.error(f"Failed to track login: {commit_error}")
+                db.session.rollback()
 
         return {
             'user_id': user.id,

@@ -116,7 +116,8 @@ def get_my_job_details(job_id):
                     'file_size': file_storage.file_size,
                     'mime_type': file_storage.mime_type,
                     'upload_source': file_storage.upload_source,
-                    'processing_status': file_storage.processing_status
+                    'processing_status': file_storage.processing_status,
+                    'blob_url': file_storage.blob_url
                 }
 
         # Get processing logs if available

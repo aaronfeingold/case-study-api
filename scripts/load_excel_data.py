@@ -262,7 +262,7 @@ class ExcelDataLoader:
                     business_id = int(row['BusinessEntityID'])
                     if business_id not in person_lookup:
                         person_lookup[business_id] = row.to_dict()
-                
+
                 store_lookup = {}
                 for _, row in stores_df.iterrows():
                     business_id = int(row['BusinessEntityID'])

@@ -106,7 +106,7 @@ class WebSocketManager:
                 'timestamp': int(time.time() * 1000)
             })
 
-    def send_task_error(self, task_id: str, error: str, stage: str = None, user_id: str = None):
+    def send_task_error(self, task_id: str, error: str, stage: str = None, user_id: str = None, filename: str = None):
         """Send error notification"""
         self.send_task_update(task_id, {
             'type': 'error',
@@ -121,6 +121,7 @@ class WebSocketManager:
                 'task_id': task_id,
                 'status': 'failed',
                 'error': error,
+                'filename': filename,
                 'timestamp': int(time.time() * 1000)
             })
 

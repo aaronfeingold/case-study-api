@@ -38,21 +38,45 @@ def get_invoices():
 
         # User filtering logic
         if is_admin():
+            current_app.logger.info(f"[GET-INVOICES] Admin user - view_all={view_all}, filter_user_id={filter_user_id}, filter_user_ids={filter_user_ids}")
             # Admin viewing all invoices with optional user filter
             if not view_all and not filter_user_id and not filter_user_ids:
                 # Default: show invoices uploaded by this admin OR with no user (legacy)
+                current_app.logger.info(f"[GET-INVOICES] Applying default admin filter (current user OR NULL)")
                 query = query.filter(
                     (Invoice.uploaded_by_user_id == g.current_user_id) |
                     (Invoice.uploaded_by_user_id == None)
                 )
             elif filter_user_ids:
                 # Admin filtering by multiple users (new multi-select)
+                # Supports special value 'null' or 'unassigned' to filter for NULL uploaded_by_user_id
                 user_id_strings = [uid.strip() for uid in filter_user_ids.split(',') if uid.strip()]
+                current_app.logger.info(f"[GET-INVOICES] Filtering by user_ids: {user_id_strings}")
                 if user_id_strings:
-                    # Convert string UUIDs to UUID objects for proper comparison
+                    # Check if filtering includes NULL/unassigned invoices
+                    include_null = any(uid.lower() in ['null', 'unassigned'] for uid in user_id_strings)
+                    # Get actual UUID strings (excluding 'null' and 'unassigned')
+                    uuid_strings = [uid for uid in user_id_strings if uid.lower() not in ['null', 'unassigned']]
+
                     try:
-                        user_id_list = [uuid.UUID(uid) for uid in user_id_strings]
-                        query = query.filter(Invoice.uploaded_by_user_id.in_(user_id_list))
+                        filter_conditions = []
+
+                        # Add user ID conditions
+                        if uuid_strings:
+                            user_id_list = [uuid.UUID(uid) for uid in uuid_strings]
+                            current_app.logger.info(f"[GET-INVOICES] Converted to UUID list: {user_id_list}")
+                            filter_conditions.append(Invoice.uploaded_by_user_id.in_(user_id_list))
+
+                        # Add NULL condition if requested
+                        if include_null:
+                            current_app.logger.info(f"[GET-INVOICES] Including NULL/unassigned invoices")
+                            filter_conditions.append(Invoice.uploaded_by_user_id == None)
+
+                        # Apply combined filter (OR condition)
+                        if filter_conditions:
+                            from sqlalchemy import or_
+                            query = query.filter(or_(*filter_conditions))
+
                     except ValueError as e:
                         current_app.logger.error(f"Invalid user ID format in filter: {e}")
                         return jsonify({'error': 'Invalid user ID format'}), 400
@@ -83,6 +107,8 @@ def get_invoices():
         invoices = query.order_by(Invoice.invoice_date.desc()).paginate(
             page=page, per_page=per_page, error_out=False
         )
+
+        current_app.logger.info(f"[GET-INVOICES] Query returned {invoices.total} total invoices, {len(invoices.items)} on this page")
 
         return jsonify({
             'invoices': [invoice.to_dict() for invoice in invoices.items],
@@ -307,6 +333,7 @@ def process_invoice_batch():
 
         # Get user from Flask g object (set by @require_auth decorator)
         user_id = g.current_user_id
+        current_app.logger.info(f"[PROCESS-BATCH] User ID from g.current_user_id: {user_id}")
 
         task_ids = []
 
@@ -334,6 +361,16 @@ def process_invoice_batch():
             db.session.add(file_storage)
             db.session.flush()
 
+            # Audit log for file upload
+            from app.utils.audit import create_audit_log
+            create_audit_log(
+                table_name='file_storage',
+                record_id=file_storage.id,
+                action='CREATE',
+                new_values=file_storage.to_dict(),
+                reason=f'File uploaded for batch processing: {filename}'
+            )
+
             # Create ProcessingJob record
             processing_job = ProcessingJob(
                 id=task_id,
@@ -346,6 +383,16 @@ def process_invoice_batch():
                 cleanup=options.get('cleanup', True)
             )
             db.session.add(processing_job)
+            db.session.flush()
+
+            # Audit log for processing job creation
+            create_audit_log(
+                table_name='processing_jobs',
+                record_id=processing_job.id,
+                action='CREATE',
+                new_values=processing_job.to_dict(),
+                reason=f'Processing job created for file: {filename}'
+            )
 
             task_ids.append(task_id)
 
@@ -357,12 +404,20 @@ def process_invoice_batch():
             job = ProcessingJob.query.get(task_id)
             file_storage = FileStorage.query.get(job.file_storage_id)
 
+            # Add user_id to options for notifications
+            processing_options = {
+                **options,
+                'user_id': str(user_id),
+                'user_email': getattr(g, 'current_user_email', None)
+            }
+            current_app.logger.info(f"[PROCESS-BATCH] Processing options for task {task_id}: user_id={processing_options.get('user_id')}")
+
             # Start async processing
             async_processor.process_invoice_image_async.delay(
                 file_storage.blob_url,
                 file_storage.file_name,
                 str(task_id),
-                options
+                processing_options
             )
 
         current_app.logger.info(f"Started batch processing: {len(task_ids)} tasks")
@@ -705,15 +760,30 @@ def get_invoice_users():
             Invoice, Invoice.uploaded_by_user_id == User.id
         ).distinct().all()
 
+        # Check if there are any unassigned invoices (NULL uploaded_by_user_id)
+        unassigned_count = db.session.query(Invoice).filter(
+            Invoice.uploaded_by_user_id == None
+        ).count()
+
+        user_list = [
+            {
+                'id': str(user.id),
+                'name': user.name,
+                'email': user.email
+            }
+            for user in users
+        ]
+
+        # Add "Unassigned" option if there are any unassigned invoices
+        if unassigned_count > 0:
+            user_list.insert(0, {
+                'id': 'null',
+                'name': f'Unassigned ({unassigned_count})',
+                'email': None
+            })
+
         return jsonify({
-            'users': [
-                {
-                    'id': str(user.id),
-                    'name': user.name,
-                    'email': user.email
-                }
-                for user in users
-            ]
+            'users': user_list
         })
 
     except Exception as e:

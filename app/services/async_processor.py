@@ -13,6 +13,7 @@ from celery import Celery
 from flask import current_app
 from app.services.llm_service import get_llm_service
 from app.services.websocket_manager import get_websocket_manager
+from app.services.redis_event_bridge import get_redis_event_bridge
 from app.models import Invoice, InvoiceLineItem
 from app import db
 from decimal import Decimal
@@ -44,6 +45,70 @@ def get_flask_app():
         from app import create_app
         _flask_app = create_app()
     return _flask_app
+
+
+def send_progress_update(task_id: str, progress: int, message: str, stage: str = None):
+    """Send progress update via Redis (works from Celery worker)"""
+    bridge = get_redis_event_bridge()
+    bridge.publish_task_update(task_id, {
+        'type': 'progress',
+        'progress': progress,
+        'message': message,
+        'stage': stage,
+        'timestamp': int(time.time() * 1000)
+    })
+
+
+def send_task_complete_update(task_id: str, result: Dict[str, Any], user_id: str = None):
+    """Send task completion update via Redis (works from Celery worker)"""
+    bridge = get_redis_event_bridge()
+    bridge.publish_task_update(task_id, {
+        'type': 'complete',
+        'result': result,
+        'timestamp': int(time.time() * 1000)
+    })
+
+    # Also send user notification
+    if user_id:
+        bridge.publish_user_notification(user_id, {
+            'type': 'job_completed',
+            'task_id': task_id,
+            'status': 'completed',
+            'filename': result.get('filename'),
+            'timestamp': int(time.time() * 1000)
+        })
+
+
+def send_task_error_update(task_id: str, error: str, user_id: str = None, filename: str = None):
+    """Send task error update via Redis (works from Celery worker)"""
+    bridge = get_redis_event_bridge()
+    bridge.publish_task_update(task_id, {
+        'type': 'error',
+        'error': error,
+        'timestamp': int(time.time() * 1000)
+    })
+
+    # Also send user notification
+    if user_id:
+        bridge.publish_user_notification(user_id, {
+            'type': 'job_failed',
+            'task_id': task_id,
+            'status': 'failed',
+            'error': error,
+            'filename': filename,
+            'timestamp': int(time.time() * 1000)
+        })
+
+
+def send_stage_update(task_id: str, stage: str, description: str):
+    """Send stage start update via Redis (works from Celery worker)"""
+    bridge = get_redis_event_bridge()
+    bridge.publish_task_update(task_id, {
+        'type': 'stage_start',
+        'stage': stage,
+        'description': description,
+        'timestamp': int(time.time() * 1000)
+    })
 
 
 def make_celery(app):
@@ -81,7 +146,6 @@ def process_invoice_image_async(self, image_data_or_url: str, filename: str, tas
 def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: str, task_id: str, options: Dict[str, Any] = None):
     """Implementation of invoice image processing"""
     llm_service = get_llm_service()
-    ws_manager = get_websocket_manager()
     options = options or {}
 
     try:
@@ -95,13 +159,11 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
             db.session.commit()
 
         # Stage 1: Get image data
-        if ws_manager:
-            ws_manager.send_stage_start(task_id, 'fetch', 'Preparing image for processing...')
+        send_stage_update(task_id, 'fetch', 'Preparing image for processing...')
 
         if image_data_or_url.startswith('http'):
             # Download from URL
-            if ws_manager:
-                ws_manager.send_progress(task_id, 10, 'Downloading image...', 'fetch')
+            send_progress_update(task_id, 10, 'Downloading image...', 'fetch')
 
             response = requests.get(image_data_or_url, timeout=30)
             response.raise_for_status()
@@ -114,17 +176,14 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
             else:
                 image_data = image_data_or_url
 
-        if ws_manager:
-            ws_manager.send_stage_complete(task_id, 'fetch', {'size_bytes': len(image_data)})
+        send_progress_update(task_id, 20, f'Image ready ({len(image_data)} bytes)', 'fetch')
 
         # Stage 2: LLM Processing
-        if ws_manager:
-            ws_manager.send_stage_start(task_id, 'llm_extraction', 'Analyzing invoice with AI...')
+        send_stage_update(task_id, 'llm_extraction', 'Analyzing invoice with AI...')
 
         # Progress callback for LLM processing
         def progress_callback(progress, message):
-            if ws_manager:
-                ws_manager.send_progress(task_id, 30 + int(progress * 50), message, 'llm_extraction')
+            send_progress_update(task_id, 30 + int(progress * 50), message, 'llm_extraction')
 
         # Extract invoice data using LLM
         extraction_result = llm_service.extract_invoice_from_image(
@@ -134,19 +193,14 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
         if not extraction_result.get('success'):
             raise Exception(f"LLM extraction failed: {extraction_result.get('error')}")
 
-        if ws_manager:
-            ws_manager.send_stage_complete(task_id, 'llm_extraction', {
-                'confidence_score': extraction_result.get('confidence_score'),
-                'processing_time_ms': extraction_result.get('processing_time_ms')
-            })
+        send_progress_update(task_id, 80, f'Extraction complete (confidence: {extraction_result.get("confidence_score", 0):.0%})', 'llm_extraction')
 
         # Stage 3: Data Validation
         structured_data = extraction_result.get('structured_data', {})
         confidence_score = extraction_result.get('confidence_score', 0.7)
 
-        if ws_manager:
-            ws_manager.send_stage_start(task_id, 'validation', 'Validating extracted data...')
-            ws_manager.send_progress(task_id, 85, 'Checking data quality...', 'validation')
+        send_stage_update(task_id, 'validation', 'Validating extracted data...')
+        send_progress_update(task_id, 85, 'Checking data quality...', 'validation')
 
         # Basic validation
         validation_errors = []
@@ -157,11 +211,7 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
 
         requires_review = len(validation_errors) > 0 or confidence_score < options.get('confidence_threshold', 0.8)
 
-        if ws_manager:
-            ws_manager.send_stage_complete(task_id, 'validation', {
-                'validation_errors': validation_errors,
-                'requires_review': requires_review
-            })
+        send_progress_update(task_id, 90, 'Validation complete', 'validation')
 
         # Stage 4: Auto-save (if enabled and high confidence)
         invoice_id = None
@@ -175,22 +225,21 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
             save_skip_reason = "Invoice requires human review due to low confidence or validation errors"
 
         if options.get('auto_save', False) and not requires_review:
-            if ws_manager:
-                ws_manager.send_stage_start(task_id, 'save', 'Saving invoice to database...')
-                ws_manager.send_progress(task_id, 90, 'Creating invoice record...', 'save')
+            send_stage_update(task_id, 'save', 'Saving invoice to database...')
+            send_progress_update(task_id, 90, 'Creating invoice record...', 'save')
 
             try:
                 user_id = options.get('user_id')
+                current_app.logger.info(f"[ASYNC-PROCESSOR] Saving invoice - user_id from options: {user_id}")
                 invoice_id = save_invoice_to_database(structured_data, filename, confidence_score, user_id)
                 auto_saved = True
 
-                if ws_manager:
-                    ws_manager.send_stage_complete(task_id, 'save', {'invoice_id': invoice_id})
+                send_progress_update(task_id, 95, 'Invoice saved successfully', 'save')
 
             except ValueError as e:
                 # Duplicate invoice detected
                 error_msg = str(e)
-                if "already exists" in error_msg.lower() or "duplicate" in error_msg.lower():
+                if "already exists" in error_msg.lower() or "duplicate" in error_msg.lower() or "already been processed" in error_msg.lower():
                     duplicate_detected = True
                     save_skip_reason = error_msg
                     current_app.logger.warning(f"Duplicate invoice detected: {error_msg}")
@@ -229,10 +278,9 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
             job.result_data = final_result
             db.session.commit()
 
-        if ws_manager:
-            ws_manager.send_progress(task_id, 100, 'Processing complete!', 'complete')
-            user_id = options.get('user_id') if options else None
-            ws_manager.send_task_complete(task_id, final_result, user_id=user_id)
+        send_progress_update(task_id, 100, 'Processing complete!', 'complete')
+        user_id = options.get('user_id') if options else None
+        send_task_complete_update(task_id, final_result, user_id=user_id)
 
         return final_result
 
@@ -250,9 +298,8 @@ def _process_invoice_image_async_impl(self, image_data_or_url: str, filename: st
         except:
             pass
 
-        if ws_manager:
-            user_id = options.get('user_id') if options else None
-            ws_manager.send_task_error(task_id, error_message, user_id=user_id)
+        user_id = options.get('user_id') if options else None
+        send_task_error_update(task_id, error_message, user_id=user_id, filename=filename)
 
         return {
             'task_id': task_id,
@@ -271,17 +318,14 @@ def process_text_analysis_async(self, text_content: str, analysis_type: str, tas
 def _process_text_analysis_async_impl(self, text_content: str, analysis_type: str, task_id: str, options: Dict[str, Any] = None):
     """Implementation of text analysis processing"""
     llm_service = get_llm_service()
-    ws_manager = get_websocket_manager()
     options = options or {}
 
     try:
-        if ws_manager:
-            ws_manager.send_stage_start(task_id, 'analysis', f'Starting {analysis_type} analysis...')
+        send_stage_update(task_id, 'analysis', f'Starting {analysis_type} analysis...')
 
         # Progress callback
         def progress_callback(progress, message):
-            if ws_manager:
-                ws_manager.send_progress(task_id, int(progress * 100), message, 'analysis')
+            send_progress_update(task_id, int(progress * 100), message, 'analysis')
 
         # Analyze with LLM
         analysis_result = llm_service.analyze_text(
@@ -298,8 +342,7 @@ def _process_text_analysis_async_impl(self, text_content: str, analysis_type: st
             'completed_at': int(time.time() * 1000)
         }
 
-        if ws_manager:
-            ws_manager.send_task_complete(task_id, final_result)
+        send_task_complete_update(task_id, final_result)
 
         return final_result
 
@@ -307,8 +350,7 @@ def _process_text_analysis_async_impl(self, text_content: str, analysis_type: st
         error_message = str(e)
         current_app.logger.error(f"Text analysis failed: {error_message}")
 
-        if ws_manager:
-            ws_manager.send_task_error(task_id, error_message)
+        send_task_error_update(task_id, error_message)
 
         return {
             'task_id': task_id,
@@ -326,13 +368,11 @@ def process_webhook_request_async(self, webhook_data: Dict[str, Any], task_id: s
 
 def _process_webhook_request_async_impl(self, webhook_data: Dict[str, Any], task_id: str):
     """Implementation of webhook request processing"""
-    ws_manager = get_websocket_manager()
 
     try:
         webhook_type = webhook_data.get('type', 'unknown')
 
-        if ws_manager:
-            ws_manager.send_stage_start(task_id, 'webhook', f'Processing {webhook_type} webhook...')
+        send_stage_update(task_id, 'webhook', f'Processing {webhook_type} webhook...')
 
         if webhook_type == 'invoice_uploaded':
             # Process as invoice
@@ -356,8 +396,7 @@ def _process_webhook_request_async_impl(self, webhook_data: Dict[str, Any], task
                 'completed_at': int(time.time() * 1000)
             }
 
-            if ws_manager:
-                ws_manager.send_task_complete(task_id, result)
+            send_task_complete_update(task_id, result)
 
             return result
 
@@ -365,8 +404,7 @@ def _process_webhook_request_async_impl(self, webhook_data: Dict[str, Any], task
         error_message = str(e)
         current_app.logger.error(f"Webhook processing failed: {error_message}")
 
-        if ws_manager:
-            ws_manager.send_task_error(task_id, error_message)
+        send_task_error_update(task_id, error_message)
 
         return {
             'task_id': task_id,
@@ -414,6 +452,15 @@ def save_invoice_to_database(structured_data: Dict[str, Any], filename: str, con
         sales_order_id = (max_sales_order or 0) + 1
 
         # Create invoice record
+        # Handle user_id being either a string or UUID object
+        if user_id:
+            if isinstance(user_id, uuid.UUID):
+                uploaded_by_user_id_value = user_id
+            else:
+                uploaded_by_user_id_value = uuid.UUID(user_id)
+        else:
+            uploaded_by_user_id_value = None
+        current_app.logger.info(f"[SAVE-INVOICE] Creating invoice - user_id={user_id}, uploaded_by_user_id={uploaded_by_user_id_value}")
         invoice = Invoice(
             sales_order_id=sales_order_id,
             invoice_number=invoice_number,
@@ -422,7 +469,7 @@ def save_invoice_to_database(structured_data: Dict[str, Any], filename: str, con
             subtotal=Decimal(str(structured_data.get('subtotal', 0))),
             tax_amount=Decimal(str(structured_data.get('tax_amount', 0))),
             total_amount=Decimal(str(structured_data.get('total_amount', 0))),
-            uploaded_by_user_id=uuid.UUID(user_id) if user_id else None,
+            uploaded_by_user_id=uploaded_by_user_id_value,
             original_filename=filename,
             processed_by_llm=True,
             confidence_score=Decimal(str(confidence_score)),

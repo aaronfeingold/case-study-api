@@ -87,6 +87,7 @@ def create_app(config_name=None):
     from app.routes.reports import reports_bp
     from app.routes.jobs import jobs_bp
     from app.routes.dashboard import dashboard_bp
+    from app.routes.auth import auth_bp
 
     # API v1 routes
     api_prefix = f'/api/{API_VERSION}'
@@ -96,6 +97,7 @@ def create_app(config_name=None):
     app.register_blueprint(reports_bp, url_prefix=f'{api_prefix}/reports')
     app.register_blueprint(jobs_bp, url_prefix=f'{api_prefix}/jobs')
     app.register_blueprint(dashboard_bp, url_prefix=f'{api_prefix}/dashboard')
+    app.register_blueprint(auth_bp, url_prefix=f'{api_prefix}/auth')
 
     # Register analytics middleware
     try:
@@ -107,6 +109,10 @@ def create_app(config_name=None):
     # Initialize WebSocket manager
     from app.services.websocket_manager import init_websocket_manager
     init_websocket_manager(socketio)
+
+    # Initialize Redis subscriber to forward worker events to WebSocket clients
+    from app.services.redis_subscriber import init_redis_subscriber
+    init_redis_subscriber(socketio)
 
     # Initialize Celery for async processing
     try:
